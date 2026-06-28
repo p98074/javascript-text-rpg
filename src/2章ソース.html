@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>テキストRPG</title>
+<style>
+  body { max-width: 600px; margin: 20px auto; padding: 0 12px; }
+  #log-area 
+  { 
+    border: 1px solid #ccc; 
+    padding: 8px; 
+    height: 240px; 
+    overflow-y: auto; 
+    background: #fff;
+  }
+  #status-area 
+  {
+    border: 1px solid #ccc; padding: 8px; margin-top: 6px; display: none;
+  }
+  #btn-area { margin-top: 8px; min-height: 36px; }
+  #btn-area button { margin: 2px; }
+  #explore-wrap { margin-top: 6px; display: none; }
+</style>
+</head>
+<body>
+<h2 id="floor-info">テキストRPG</h2>
+<div id="log-area"></div>
+<div id="status-area"></div>
+<div id="explore-wrap">
+  探索率: <span id="explore-pct">0%</span>
+</div>
+<div id="btn-area"></div>
+
+<script>
+// =============================================
+// データ定義
+// =============================================
+
+// パーティメンバーのテンプレート（名前と最大HPを定義）
+const MEMBER_TEMPLATES = [
+  { name: '戦士',    maxHp: 120 },
+  { name: '魔法使い', maxHp: 70  },
+  { name: '武闘家',  maxHp: 90  },
+];
+
+// 雑魚敵・ボス敵のベースデータ（階数に応じてスケールされる）
+const MONSTER = { name: 'モンスター',     baseHp: 30,  baseAtk: 8  };
+const BOSS    = { name: 'ボスモンスター', baseHp: 150, baseAtk: 24 };
+
+// =============================================
+// ユーティリティ
+// =============================================
+
+// min〜maxの範囲でランダムな整数を返す
+function rand(min, max) {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+// =============================================
+// モデル（データ構造）
+// =============================================
+
+// キャラクター1人分のデータ
+class Character {
+  constructor(name, maxHp) {
+    this.name = name;
+    this.maxHp = maxHp;
+    this.currentHp = maxHp;
+  }
+  isAlive() { return this.currentHp > 0; }
+}
+
+// パーティ全体のデータ（レベル・所持金・攻撃力はパーティ共通）
+class PlayerParty {
+  constructor() {
+    this.level = 1;
+    this.gold = 200;
+    this.attackPower = 18;
+    // MEMBER_TEMPLATESからCharacterの配列を生成
+    this.members = MEMBER_TEMPLATES.map(t => new Character(t.name, t.maxHp));
+  }
+
+  getInnCost()     { return this.level * 20; }
+  getUpgradeCost() { return this.level * 50; }
+
+  // パーティ全員のHPを最大値まで回復
+  recoverAll() {
+    this.members.forEach(m => { m.currentHp = m.maxHp; });
+  }
+
+  // レベルアップ処理（HPは回復しない。最大HPと攻撃力を上昇させる）
+  levelUp() {
+    this.level += 1;
+    this.attackPower = Math.floor(this.attackPower * 1.3);
+    this.members.forEach(m => {
+      m.maxHp = Math.floor(m.maxHp * 1.2);
+      // currentHpは据え置き（回復なし）
+    });
+  }
+
+  // パーティ全員が生存しているかを返す（1人でもHP0以下ならfalse）
+  isAllAlive() {
+    return !this.members.some(m => m.currentHp <= 0);
+  }
+
+  // 生存メンバーからランダムに1人選んでダメージを与え、対象を返す
+  applyDamage(dmg) {
+    const alive = this.members.filter(m => m.isAlive());
+    const target = alive[rand(0, alive.length - 1)];
+    target.currentHp = Math.max(0, target.currentHp - dmg);
+    return target;
+  }
+}
+
+// モンスター1体分のデータ（階数に応じてHPと攻撃力をスケール）
+class Monster {
+  constructor(template, floor, isBoss) {
+    const scale = 1 + (floor - 1) * 0.15;
+    this.name = template.name;
+    this.maxHp = Math.floor(template.baseHp * scale);
+    this.hp = this.maxHp;
+    this.attackPower = Math.floor(template.baseAtk * scale);
+    this.isBoss = isBoss;
+  }
+  isAlive()        { return this.hp > 0; }
+  applyDamage(dmg) { this.hp = Math.max(0, this.hp - dmg); }
+}
+
+// ダンジョン進行データ（ゲーム開始時に1度だけ生成し、使い回す）
+class DungeonData {
+  constructor() {
+    this.floor = 1;
+    this.progress = 0;
+    this.isBossDefeated = false;
+  }
+
+  // 階の探索状態をリセット（ボス撃破フラグも含む）
+  resetProgress() {
+    this.progress = 0;
+    this.isBossDefeated = false;
+  }
+
+  // 探索率を5%加算（100%を上限とする）
+  incrementProgress() {
+    this.progress = Math.min(100, this.progress + 5);
+  }
+
+  // 次の階へ進む（floor加算＋探索状態をリセット）
+  nextFloor() {
+    this.floor += 1;
+    this.resetProgress();
+  }
+
+  // 町に帰還する（floorを0にリセット。ダンジョン未入場の状態を表す）
+  returnToTown() {
+    this.floor = 0;
+    this.resetProgress();
+  }
+}
+
+</script>
+</body>
+</html>

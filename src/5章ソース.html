@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>テキストRPG</title>
+<style>
+  body { max-width: 600px; margin: 20px auto; padding: 0 12px; }
+  #log-area 
+  { 
+    border: 1px solid #ccc; 
+    padding: 8px; 
+    height: 240px; 
+    overflow-y: auto; 
+    background: #fff;
+  }
+  #status-area 
+  {
+    border: 1px solid #ccc; padding: 8px; margin-top: 6px; display: none;
+  }
+  #btn-area { margin-top: 8px; min-height: 36px; }
+  #btn-area button { margin: 2px; }
+  #explore-wrap { margin-top: 6px; display: none; }
+</style>
+</head>
+<body>
+<h2 id="floor-info">テキストRPG</h2>
+<div id="log-area"></div>
+<div id="status-area"></div>
+<div id="explore-wrap">
+  探索率: <span id="explore-pct">0%</span>
+</div>
+<div id="btn-area"></div>
+
+<script>
+// =============================================
+// データ定義
+// =============================================
+
+// パーティメンバーのテンプレート（名前と最大HPを定義）
+const MEMBER_TEMPLATES = [
+  { name: '戦士',    maxHp: 120 },
+  { name: '魔法使い', maxHp: 70  },
+  { name: '武闘家',  maxHp: 90  },
+];
+
+// 雑魚敵・ボス敵のベースデータ（階数に応じてスケールされる）
+const MONSTER = { name: 'モンスター',     baseHp: 30,  baseAtk: 8  };
+const BOSS    = { name: 'ボスモンスター', baseHp: 150, baseAtk: 24 };
+
+// =============================================
+// ユーティリティ
+// =============================================
+
+// min〜maxの範囲でランダムな整数を返す
+function rand(min, max) {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+// =============================================
+// モデル（データ構造）
+// =============================================
+
+// キャラクター1人分のデータ
+class Character {
+  constructor(name, maxHp) {
+    this.name = name;
+    this.maxHp = maxHp;
+    this.currentHp = maxHp;
+  }
+  isAlive() { return this.currentHp > 0; }
+}
+
+// パーティ全体のデータ（レベル・所持金・攻撃力はパーティ共通）
+class PlayerParty {
+  constructor() {
+    this.level = 1;
+    this.gold = 200;
+    this.attackPower = 18;
+    // MEMBER_TEMPLATESからCharacterの配列を生成
+    this.members = MEMBER_TEMPLATES.map(t => new Character(t.name, t.maxHp));
+  }
+
+  getInnCost()     { return this.level * 20; }
+  getUpgradeCost() { return this.level * 50; }
+
+  // パーティ全員のHPを最大値まで回復
+  recoverAll() {
+    this.members.forEach(m => { m.currentHp = m.maxHp; });
+  }
+
+  // レベルアップ処理（HPは回復しない。最大HPと攻撃力を上昇させる）
+  levelUp() {
+    this.level += 1;
+    this.attackPower = Math.floor(this.attackPower * 1.3);
+    this.members.forEach(m => {
+      m.maxHp = Math.floor(m.maxHp * 1.2);
+      // currentHpは据え置き（回復なし）
+    });
+  }
+
+  // パーティ全員が生存しているかを返す（1人でもHP0以下ならfalse）
+  isAllAlive() {
+    return !this.members.some(m => m.currentHp <= 0);
+  }
+
+  // 生存メンバーからランダムに1人選んでダメージを与え、対象を返す
+  applyDamage(dmg) {
+    const alive = this.members.filter(m => m.isAlive());
+    const target = alive[rand(0, alive.length - 1)];
+    target.currentHp = Math.max(0, target.currentHp - dmg);
+    return target;
+  }
+}
+
+// モンスター1体分のデータ（階数に応じてHPと攻撃力をスケール）
+class Monster {
+  constructor(template, floor, isBoss) {
+    const scale = 1 + (floor - 1) * 0.15;
+    this.name = template.name;
+    this.maxHp = Math.floor(template.baseHp * scale);
+    this.hp = this.maxHp;
+    this.attackPower = Math.floor(template.baseAtk * scale);
+    this.isBoss = isBoss;
+  }
+  isAlive()        { return this.hp > 0; }
+  applyDamage(dmg) { this.hp = Math.max(0, this.hp - dmg); }
+}
+
+// ダンジョン進行データ（ゲーム開始時に1度だけ生成し、使い回す）
+class DungeonData {
+  constructor() {
+    this.floor = 1;
+    this.progress = 0;
+    this.isBossDefeated = false;
+  }
+
+  // 階の探索状態をリセット（ボス撃破フラグも含む）
+  resetProgress() {
+    this.progress = 0;
+    this.isBossDefeated = false;
+  }
+
+  // 探索率を5%加算（100%を上限とする）
+  incrementProgress() {
+    this.progress = Math.min(100, this.progress + 5);
+  }
+
+  // 次の階へ進む（floor加算＋探索状態をリセット）
+  nextFloor() {
+    this.floor += 1;
+    this.resetProgress();
+  }
+
+  // 町に帰還する（floorを0にリセット。ダンジョン未入場の状態を表す）
+  returnToTown() {
+    this.floor = 0;
+    this.resetProgress();
+  }
+}
+
+// =============================================
+// View（DOM操作。ロジックは持たない）
+// =============================================
+const View = {
+  logEl:       document.getElementById('log-area'),
+  statusEl:    document.getElementById('status-area'),
+  btnEl:       document.getElementById('btn-area'),
+  floorEl:     document.getElementById('floor-info'),
+  exploreWrap: document.getElementById('explore-wrap'),
+  explorePct:  document.getElementById('explore-pct'),
+
+  // ログエリアに1行追加してスクロールを末尾に合わせる
+  log(text) {
+    const d = document.createElement('div');
+    d.textContent = text;
+    this.logEl.appendChild(d);
+    this.logEl.scrollTop = this.logEl.scrollHeight;
+  },
+
+  clearLog() { this.logEl.innerHTML = ''; },
+
+  // ボタン一覧を再描画する。btns は { label, action } の配列
+  setButtons(btns) {
+    this.btnEl.innerHTML = '';
+    btns.forEach(b => {
+      const el = document.createElement('button');
+      el.textContent = b.label;
+      el.addEventListener('click', () => GameMgr.handleAction(b.action));
+      this.btnEl.appendChild(el);
+    });
+  },
+
+  // ステータスエリアを更新する。monster が null なら敵情報は非表示
+  updateStatus(party, monster) {
+    let html = '<b>パーティ</b><br>';
+    party.members.forEach(m => {
+      html += `${m.name}: ${m.currentHp} / ${m.maxHp} HP<br>`;
+    });
+    html += `<br>Lv.${party.level} / Gold: ${party.gold} / ATK: ${party.attackPower}`;
+    if (monster) {
+      // 戦闘中：敵の名前とHPを表示
+      html += `<br><br><b>${monster.name}</b><br>`;
+      html += `HP: ${monster.hp} / ${monster.maxHp}`;
+    }
+    this.statusEl.innerHTML = html;
+    this.statusEl.style.display = 'block';
+  },
+
+  hideStatus() {
+    this.statusEl.style.display = 'none';
+    this.statusEl.innerHTML = '';
+  },
+
+  setFloor(text) { this.floorEl.textContent = text; },
+
+  // 探索率を表示する
+  setExplore(pct) {
+    this.exploreWrap.style.display = 'block';
+    this.explorePct.textContent = pct + '%';
+  },
+
+  hideExplore() { this.exploreWrap.style.display = 'none'; },
+};
+
+// =============================================
+// ステートパターン
+// 各状態オブジェクトは enter()（画面初期化）と action()（操作受付）を持つ
+// =============================================
+
+// --- タイトル画面 ---
+const TitleState = {
+  enter(gm) {
+    View.clearLog();
+    View.hideStatus();
+    View.hideExplore();
+    View.setFloor('テキストRPG');
+    View.log('=== テキストRPG ===');
+    View.log('勇気ある者よ、ダンジョンの奥に潜む魔王を倒せ。');
+    View.setButtons([
+      { label: '初めから', action: 'newGame'  },
+      { label: '続きから', action: 'continue' },
+    ]);
+  },
+  action(gm, action) {
+    switch (action) {
+      case 'newGame':
+        // パーティとダンジョンを初期化してダンジョンへ
+        gm.party = new PlayerParty();
+        gm.dungeon = new DungeonData();
+        gm.changeState(ExploreState);
+        break;
+      case 'continue':
+        alert('未対応です');
+        break;
+    }
+  },
+};
+
+// --- 町画面 ---
+const TownState = {
+  enter(gm) {
+    View.clearLog();
+    View.hideExplore();
+    View.setFloor('町');
+    View.log('=== 町 ===');
+    View.log(`宿屋: HP全快 (${gm.party.getInnCost()}G) / ` +
+      `武器屋: レベルアップ (${gm.party.getUpgradeCost()}G)`);
+    View.updateStatus(gm.party, null);
+    this.refreshButtons(gm);
+  },
+  action(gm, action) {
+    const p = gm.party;
+    switch (action) {
+      case 'inn': {
+        const cost = p.getInnCost();
+        if (p.gold < cost) { View.log(`所持金が足りない（必要: ${cost}G）`); return; }
+        p.gold -= cost;
+        p.recoverAll();
+        View.log(`宿屋に泊まった。(-${cost}G) 全員のHPが回復した。`);
+        View.updateStatus(p, null);
+        this.refreshButtons(gm);
+        break;
+      }
+      case 'shop': {
+        const cost = p.getUpgradeCost();
+        if (p.gold < cost) { View.log(`所持金が足りない（必要: ${cost}G）`); return; }
+        p.gold -= cost;
+        p.levelUp();
+        View.log(`全員レベルアップ！(-${cost}G) Lv.${p.level} ATK: ${p.attackPower}`);
+        View.log('※レベルアップではHPは回復しません。');
+        View.updateStatus(p, null);
+        this.refreshButtons(gm);
+        break;
+      }
+      case 'enterDungeon':
+        // floor を 1 に戻してダンジョンへ（DungeonData は使い回す）
+        gm.dungeon.floor = 1;
+        gm.dungeon.resetProgress();
+        gm.changeState(ExploreState);
+        break;
+      case 'save':
+        alert('未対応です');
+        break;
+    }
+  },
+  // 現在のレベルに応じてボタンのコストを更新する
+  refreshButtons(gm) {
+    const p = gm.party;
+    View.setButtons([
+      { label: `宿屋 (${p.getInnCost()}G)`,      action: 'inn'          },
+      { label: `武器屋 (${p.getUpgradeCost()}G)`, action: 'shop'         },
+      { label: 'ダンジョンに入る',                 action: 'enterDungeon' },
+      { label: 'セーブ',                           action: 'save'         },
+    ]);
+  },
+};
+// --- ゲームオーバー画面 ---
+const GameOverState = {
+  enter(gm) {
+    View.clearLog();
+    View.log('=== GAME OVER ===');
+    View.log('パーティは全滅した。');
+    View.setButtons([{ label: 'タイトルへ戻る', action: 'toTitle' }]);
+  },
+  action(gm, action) {
+    switch (action) {
+      case 'toTitle':
+        gm.changeState(TitleState);
+        break;
+    }
+  },
+};
+
+// =============================================
+// GameMgr（ゲーム全体の司令塔）
+// 状態の切り替えと、攻撃計算の実行を担当する
+// =============================================
+const GameMgr = {
+  gameState:     null, // 現在のステートオブジェクト
+  party:         null, // PlayerParty インスタンス
+  dungeon:       null, // DungeonData インスタンス（使い回す）
+  activeMonster: null, // 戦闘中のMonsterインスタンス（戦闘外はnull）
+
+  init() { this.changeState(TitleState); },
+
+  // 新しいステートに切り替えて enter() を呼ぶ
+  changeState(newState) {
+    this.gameState = newState;
+    newState.enter(this);
+  },
+
+  // ボタン押下時のエントリポイント。現在のステートに処理を委譲する
+  handleAction(action) {
+    if (this.gameState) this.gameState.action(this, action);
+  },
+
+  // 味方の攻撃処理（attackPower の ±20% のブレを計算して敵に適用）
+  executePlayerAttack() {
+    const dmg = rand(
+      Math.floor(this.party.attackPower * 0.8),
+      Math.floor(this.party.attackPower * 1.2)
+    );
+    this.activeMonster.applyDamage(dmg);
+    return dmg;
+  },
+
+  // 敵の反撃処理（attackPower の ±20% のブレを計算してパーティに適用）
+  executeEnemyAttack() {
+    const dmg = rand(
+      Math.floor(this.activeMonster.attackPower * 0.8),
+      Math.floor(this.activeMonster.attackPower * 1.2)
+    );
+    const target = this.party.applyDamage(dmg);
+    return { target, dmg };
+  },
+};
+
+// 起動
+GameMgr.init();
+</script>
+</body>
+</html>
